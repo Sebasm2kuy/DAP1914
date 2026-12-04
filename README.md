@@ -150,7 +150,7 @@ Las contraseñas se guardan como **hash SHA-256** (nunca en texto plano) dentro 
 - **Agregar SKU / caja a una posición existente** — acción directa **«Agregar SKU / caja a esta posición»** en cada fila de Movimientos (ícone «+»), en el detalle de Posición y en las filas compartidas de Stock Actual: abre el formulario con la **cabecera precargada del pallet** (coordenada, nivel, cliente, N.º stock, contenedor, DUA y fecha de esa posición) y muestra el **contenido actual**, para que solo haya que escribir el nuevo Producto, Medida y Cantidad. La cabecera de **Nuevo movimiento** y de la **Carga rápida** además **hereda en la sesión** los últimos valores usados de Cliente, N.º stock, Contenedor, DUA y Ref./documento (fecha actual e Ingreso por defecto), y «+ Agregar producto al pallet» sigue disponible para cargar varios SKUs juntos.
 - **Posición ocupada: aviso, nunca bloqueo** — al registrar sobre una posición con stock, el formulario y la Carga rápida muestran un aviso informativo: **mismo SKU** → «⚠ ya ocupada por este mismo SKU: las cajas se suman al producto existente»; **SKU distinto** → «＋ posición compartida: el nuevo SKU se agrega al mismo pallet sin pisar lo guardado». En ambos casos se puede guardar sin trabas; editar un movimiento y cambiarle **Coordenada o Nivel** recalcula el stock en la posición anterior y en la nueva (por altura incluida).
 - **Anulación controlada** con ajuste de reversa + motivo; ediciones con motivo de corrección.
-- **Reservas / bloqueos**, **conteo cíclico**, **etiquetas con QR**, **remitos**, **reportes por período** (CSV/PDF/correo).
+- **Reservas / bloqueos**, **conteo cíclico**, **etiquetas con código de barras (Code128)**, **remitos**, **reportes por período** (CSV/PDF/correo).
 - **Auditoría completa** de operaciones **con usuario responsable**, y **usuarios con permisos granulares** (invitado de solo consulta, cuentas con contraseña, panel administrativo).
 - **Respaldos automáticos** (snapshots) + respaldo JSON manual + **respaldos fechados en Drive**.
 - **Importación/exportación Excel** (SheetJS) y **modo offline completo**: la app funciona sin conexión; al reconectar, sincroniza.
@@ -173,11 +173,11 @@ Las contraseñas se guardan como **hash SHA-256** (nunca en texto plano) dentro 
 ## Estructura del repositorio
 
 ```
-index.html   → la aplicación completa (autocontenida: CSS, JS, SheetJS y generador QR inline)
+index.html   → la aplicación completa (autocontenida: CSS, JS, SheetJS y generador de código de barras Code128 inline)
 README.md    → este archivo
 ```
 
-Librerías incrustadas (con sus licencias): [SheetJS xlsx 0.20.3](https://sheetjs.com) (Apache-2.0) y [qrcode-generator 1.4.4](https://github.com/kazuhikoarase/qrcode-generator) (MIT). El flujo OAuth carga [Google Identity Services](https://developers.google.com/identity/gsi/web) desde los servidores de Google solo cuando conectás Drive.
+Librerías incrustadas (con sus licencias): [SheetJS xlsx 0.20.3](https://sheetjs.com) (Apache-2.0). El generador de **código de barras Code128** de las etiquetas es implementación propia inline (patrones del estándar ISO/IEC 15417, code set B, checksum módulo 103; sin dependencias). El flujo OAuth carga [Google Identity Services](https://developers.google.com/identity/gsi/web) desde los servidores de Google solo cuando conectás Drive.
 
 ## Seguridad y privacidad
 
