@@ -116,6 +116,8 @@ body {
 .nav-item:hover { background: var(--surface-2); color: var(--text); }
 .nav-item.active { background: var(--accent-soft); color: var(--accent-text); }
 .nav-item .count { margin-left: auto; font-size: 11px; font-weight: 700; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.nav-item .count.alarm { color: #fff; background: var(--danger); border-radius: 99px; padding: 1px 8px; margin-left: auto; animation: nacPulse 1.6s ease-in-out infinite; }
+@keyframes nacPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(180, 35, 35, .45); } 50% { box-shadow: 0 0 0 5px rgba(180, 35, 35, 0); } }
 
 .sidebar-foot { margin-top: auto; padding: 10px 8px 2px; border-top: 1px solid var(--border); font-size: 11.5px; color: var(--text-3); }
 .sidebar-foot b { color: var(--text-2); }
@@ -3450,6 +3452,7 @@ function emptyDB() {
   return {
     version: 2, movimientos: [], clientes: [], productos: [], pallets: [],
     reservas: [], auditoria: [], snapshots: [], usuarios: [],
+    nacionalizaciones: [], // { id, dua, fecha, vencimiento, contenedor, obs, retirado, creado, usuario }
     aduanaEstado: {}, // { dua: { estado, obs } }
     niveles: {}, // { coordenada: cantidad de niveles físicos } — alturas del Mapa 3D
     config: { rol: 'admin', pinHash: null, alertaPermanencia: 45 },
@@ -3472,6 +3475,7 @@ function loadDB() {
   DB.productos = Array.isArray(DB.productos) ? DB.productos : [];
   DB.pallets = Array.isArray(DB.pallets) ? DB.pallets : [];
   DB.reservas = Array.isArray(DB.reservas) ? DB.reservas : [];
+  DB.nacionalizaciones = Array.isArray(DB.nacionalizaciones) ? DB.nacionalizaciones : [];
   DB.usuarios = Array.isArray(DB.usuarios) ? DB.usuarios : [];
   DB.auditoria = Array.isArray(DB.auditoria) ? DB.auditoria : [];
   DB.snapshots = Array.isArray(DB.snapshots) ? DB.snapshots : [];
@@ -3614,6 +3618,70 @@ function clasePermanencia(dias) {
   if (dias >= limite) return 'warn';
   return 'ok';
 }
+
+/* ---------- Nacionalizaciones: retiro en 15 días hábiles ----------
+   Uruguay: nacionalizada (desaduanada) la mercadería, debe retirarse del
+   depósito aduanero dentro de los 15 días hábiles siguientes al libramiento
+   del DUA de importación definitiva (Comunicado 19/2007, DNA). Vencido el
+   plazo, la operación queda sujeta a controles o autorizaciones especiales
+   ante la Aduana; el almacenaje comercial corre según contrato desde que
+   se libera la carga. Los días hábiles excluyen sábados y domingos; el
+   vencimiento calculado se puede ajustar a mano (feriados). */
+const NAC_DIAS_RETIRO = 15;
+const NAC_POR_VENCER = 5; /* días hábiles restantes (o menos) → por vencer */
+function isoDeUTC(ms) { return new Date(ms).toISOString().slice(0, 10); }
+function esFinDeSemana(fISO) { const d = new Date(String(fISO).slice(0, 10) + 'T12:00:00Z').getUTCDay(); return d === 0 || d === 6; }
+/* Suma N días hábiles a una fecha ISO (salteando sábados y domingos) */
+function sumarDiasHabiles(fISO, n) {
+  let ms = Date.parse(String(fISO || '').slice(0, 10) + 'T12:00:00Z');
+  if (isNaN(ms)) return '';
+  let agregados = 0;
+  while (agregados < Math.max(0, n)) { ms += 86400000; if (!esFinDeSemana(isoDeUTC(ms))) agregados++; }
+  return isoDeUTC(ms);
+}
+/* Días hábiles desde el día siguiente a "desdeISO" hasta "hastaISO" inclusive */
+function diasHabilesEntre(desdeISO, hastaISO) {
+  let a = Date.parse(String(desdeISO || '').slice(0, 10) + 'T12:00:00Z');
+  const b = Date.parse(String(hastaISO || '').slice(0, 10) + 'T12:00:00Z');
+  if (isNaN(a) || isNaN(b)) return null;
+  let dias = 0;
+  while (a < b) { a += 86400000; if (!esFinDeSemana(isoDeUTC(a))) dias++; }
+  return dias;
+}
+function nacionalizaciones() { return Array.isArray(DB.nacionalizaciones) ? DB.nacionalizaciones : []; }
+/* Días hábiles restantes para retirar: negativo si el plazo ya venció */
+function diasHabilesRestantes(n) {
+  const hoy = todayISO();
+  if (!n || !n.vencimiento) return null;
+  if (n.vencimiento < hoy) return -diasHabilesEntre(n.vencimiento, hoy);
+  return diasHabilesEntre(hoy, n.vencimiento);
+}
+function estadoNacionalizacion(n) {
+  if (n.retirado) return { k: 'retirado', t: 'Retirado', cls: 'neutral' };
+  const dias = diasHabilesRestantes(n);
+  if (dias == null) return { k: 'enPlazo', t: 'En plazo', cls: 'ok' };
+  if (dias < 0) return { k: 'vencido', t: 'VENCIDO', cls: 'danger' };
+  if (dias <= NAC_POR_VENCER) return { k: 'porVencer', t: 'Por vencer', cls: 'warn' };
+  return { k: 'enPlazo', t: 'En plazo', cls: 'ok' };
+}
+function textoPlazoNac(n) {
+  if (n.retirado) return 'retirado el ' + fmtDate(n.retirado.fecha);
+  const dias = diasHabilesRestantes(n);
+  if (dias == null) return '—';
+  if (dias < 0) return 'venció hace ' + Math.abs(dias) + ' día(s) hábil(es)';
+  if (dias === 0) return 'VENCE HOY';
+  return 'quedan ' + dias + ' día(s) hábil(es)';
+}
+/* Alarmas activas de nacionalizaciones (para el Panel y el menú) */
+function nacionalizacionesPendientes() {
+  const pend = nacionalizaciones().filter(n => !n.retirado);
+  return {
+    pendientes: pend,
+    vencidas: pend.filter(n => estadoNacionalizacion(n).k === 'vencido'),
+    porVencer: pend.filter(n => estadoNacionalizacion(n).k === 'porVencer'),
+  };
+}
+
 /* Agrupación por DUA para la vista Aduana */
 function resumenPorDUA() {
   const map = new Map();
@@ -4036,6 +4104,9 @@ function renderNavCounts() {
     usuarios: String((DB.usuarios || []).filter(u => !usuarioEliminado(u)).length),
   };
   $$('#mainNav .count').forEach(el => { el.textContent = counts[el.dataset.count] || ''; });
+  /* Alarma de nacionalizaciones con plazo vencido: badge rojo en Aduana / DUA */
+  const navAdu = document.querySelector('#mainNav .nav-item[data-view="aduana"] .count');
+  if (navAdu) navAdu.classList.toggle('alarm', nacionalizacionesPendientes().vencidas.length > 0);
   const rc = $('#navRegCount'); if (rc) rc.textContent = fmtInt(k.totalMovs);
 }
 
@@ -4739,6 +4810,11 @@ RENDERERS.panel = function () {
   if (k.reservasActivas > 0) alerts.push('<div class="alert warn">' + ICONS.lock + '<div><b>' + k.reservasActivas + ' reserva(s) activa(s) · ' + fmtInt(k.cajasReservadas) + ' cajas bloqueadas.</b> Mercadería reservada que no debería egresar sin liberar la reserva. Ver el módulo <b>Reservas</b>.</div></div>');
   const DUAS_VENC = resumenPorDUA().filter(d => { const dias = diasDesde(d.primerFecha); return d.saldo > 0 && dias != null && dias >= (Number(DB.config.alertaPermanencia) || 45); });
   if (DUAS_VENC.length) alerts.push('<div class="alert warn">' + ICONS.ship + '<div><b>' + DUAS_VENC.length + ' DUA con mercadería en depósito supera(n) los ' + (Number(DB.config.alertaPermanencia) || 45) + ' días de permanencia.</b> Revisá el estado documental en <b>Aduana / DUA</b>.</div></div>');
+  /* Alarmas de nacionalizaciones: mercadería desaduanada que debe retirarse
+     dentro de los 15 días hábiles del libramiento (Comunicado 19/2007, DNA) */
+  const NAC_PEND2 = nacionalizacionesPendientes();
+  if (NAC_PEND2.vencidas.length) alerts.push('<div class="alert danger">' + ICONS.ship + '<div><b>' + NAC_PEND2.vencidas.length + ' nacionalización(es) con plazo VENCIDO: ' + NAC_PEND2.vencidas.map(n => 'DUA ' + esc(n.dua)).join(', ') + '.</b> La mercadería desaduanada debía retirarse dentro de los 15 días hábiles del libramiento: la salida queda sujeta a controles o autorizaciones especiales ante la Aduana. Gestionar en <b>Aduana / DUA → Nacionalizaciones</b>.</div></div>');
+  if (NAC_PEND2.porVencer.length) alerts.push('<div class="alert warn">' + ICONS.ship + '<div><b>' + NAC_PEND2.porVencer.length + ' nacionalización(es) por vencer: ' + NAC_PEND2.porVencer.map(n => 'DUA ' + esc(n.dua)).join(', ') + '.</b> Quedan pocos días hábiles para retirar la mercadería desaduanada (15 días hábiles desde el libramiento). Gestionar en <b>Aduana / DUA → Nacionalizaciones</b>.</div></div>');
 
   el.innerHTML =
     viewHead('Panel operativo', 'Resumen ejecutivo del depósito fiscal en tiempo real · los valores se recalculan desde los movimientos',
@@ -6242,6 +6318,154 @@ RENDERERS.prod = function (patch) {
    ============================================================ */
 const ADU_F = { q: '', estado: 'todos' };
 
+/* ============================================================
+   NACIONALIZACIONES · retiro en 15 días hábiles (vista Aduana / DUA)
+   ============================================================ */
+let NAC_EDIT = null; /* id de la nacionalización en edición (el formulario de arriba) */
+const NAC_ORDEN = { vencido: 0, porVencer: 1, enPlazo: 2, retirado: 3 };
+function stockDeDUA(dua) { return lineasDeDUA(dua).reduce((a, l) => a + Math.max(0, l.stock || 0), 0); }
+function nacOrden(a, b) {
+  return (NAC_ORDEN[estadoNacionalizacion(a).k] ?? 2) - (NAC_ORDEN[estadoNacionalizacion(b).k] ?? 2) ||
+    String(a.vencimiento || '').localeCompare(String(b.vencimiento || '')) || String(a.dua || '').localeCompare(String(b.dua || ''));
+}
+function nacionalizacionesCardHTML(dues) {
+  const nacs = nacionalizaciones();
+  const pend = nacs.filter(n => !n.retirado);
+  const venc = pend.filter(n => estadoNacionalizacion(n).k === 'vencido');
+  const porV = pend.filter(n => estadoNacionalizacion(n).k === 'porVencer');
+  const edit = NAC_EDIT ? nacs.find(n => n.id === NAC_EDIT) : null;
+  return '<div class="card" id="nacCard">' +
+    '<h2 class="card-title">' + ICONS.ship + ' Nacionalizaciones · retiro en <b>15 días hábiles</b>' +
+      '<span class="right" style="text-transform:none;font-weight:700">' +
+      (venc.length ? '<span class="badge danger">' + venc.length + ' VENCIDA(S)</span> ' : '') +
+      (porV.length ? '<span class="badge warn">' + porV.length + ' por vencer</span> ' : '') +
+      (pend.length ? '<span class="badge neutral">' + pend.length + ' pendiente(s) de retiro</span>' : '<span class="badge ok">sin pendientes</span>') +
+      '</span></h2>' +
+    '<div class="alert info" style="margin:0 0 10px">' + ICONS.alert + '<div>Una vez <b>nacionalizada</b> (desaduanada) la mercadería, hay <b>15 días hábiles</b> desde el libramiento del DUA de importación definitiva para retirarla del depósito aduanero (Comunicado 19/2007, Dirección Nacional de Aduanas). Vencido el plazo, la salida queda sujeta a <b>controles o autorizaciones especiales</b> ante la Aduana; el <b>almacenaje comercial</b> corre según contrato desde que se libera la carga. El vencimiento se calcula solo en días hábiles (sábados y domingos excluidos) y se puede ajustar a mano si hay feriados.</div></div>' +
+    (puede('aduana')
+      ? '<div class="form-grid">' +
+        fieldHTML('nacDua', edit ? 'DUA (editando)' : 'DUA nacionalizado', inp('nacDua', edit ? edit.dua : '', 'list="dl-nacdua" placeholder="ej. 819365" autocomplete="off"')) +
+        fieldHTML('nacFecha', 'Fecha de libramiento', inp('nacFecha', edit ? edit.fecha : todayISO(), 'type="date"'), 'Día del desaduanamiento (DUA de importación definitiva)') +
+        fieldHTML('nacVenc', 'Vencimiento · 15 días hábiles', inp('nacVenc', edit ? edit.vencimiento : '', 'type="date"'), 'Se calcula solo al cambiar la fecha de libramiento; ajustalo a mano si hay feriados') +
+        fieldHTML('nacCont', 'Contenedor (opcional)', inp('nacCont', edit ? (edit.contenedor || '') : '', 'list="dl-naccont" placeholder="ej. EGHU 325697-7"')) +
+        fieldHTML('nacObs', 'Observaciones (opcional)', inp('nacObs', edit ? (edit.obs || '') : '', 'placeholder="ej. nacionalización total del stock"')) +
+        '</div>' +
+        '<div class="head-actions" style="margin:10px 0 0">' +
+          '<button class="btn primary" id="nacSave">' + ICONS.plus + (edit ? ' Guardar cambios' : ' Registrar nacionalización') + '</button>' +
+          (edit ? '<button class="btn" id="nacCancelEdit">' + ICONS.x + ' Cancelar edición</button>' : '') +
+        '</div>'
+      : '') +
+    '<datalist id="dl-nacdua">' + dues.map(d => '<option value="' + esc(d.dua) + '">').join('') + '</datalist>' +
+    '<datalist id="dl-naccont">' + dues.flatMap(d => Array.from(d.contenedores)).filter(Boolean).map(c => '<option value="' + esc(c) + '">').join('') + '</datalist>' +
+    '<div id="nacTbl" style="margin-top:12px"></div>' +
+    '</div>';
+}
+function bindNacionalizaciones() {
+  const fechaEl = $('#nacFecha');
+  if (fechaEl) fechaEl.onchange = () => { if (fechaEl.value) { const v = sumarDiasHabiles(fechaEl.value, NAC_DIAS_RETIRO); if (v) $('#nacVenc').value = v; } };
+  const saveBtn = $('#nacSave');
+  if (saveBtn) saveBtn.onclick = () => {
+    clearInvalid();
+    const dua = $('#nacDua').value.trim();
+    const fecha = $('#nacFecha').value;
+    const venc = $('#nacVenc').value;
+    const cont = $('#nacCont').value.trim();
+    const obs = $('#nacObs').value.trim();
+    let ok = true;
+    if (!dua) { markInvalid('nacDua', 'Ingresá el número de DUA.'); ok = false; }
+    else if (nacionalizaciones().some(n => n.id !== NAC_EDIT && n.dua.toLowerCase() === dua.toLowerCase()))
+      { markInvalid('nacDua', 'Ese DUA ya tiene nacionalización registrada: está en la tabla de abajo.'); ok = false; }
+    if (!fecha) { markInvalid('nacFecha', 'Ingresá la fecha de libramiento (desaduanamiento).'); ok = false; }
+    if (!venc) { markInvalid('nacVenc', 'Ingresá o calculá la fecha de vencimiento.'); ok = false; }
+    else if (fecha && venc < fecha) { markInvalid('nacVenc', 'El vencimiento no puede ser anterior al libramiento.'); ok = false; }
+    if (!ok) return;
+    if (NAC_EDIT) {
+      const n = nacionalizaciones().find(x => x.id === NAC_EDIT);
+      if (n) { Object.assign(n, { dua, fecha, vencimiento: venc, contenedor: cont, obs }); auditar('Nacionalización editada', 'DUA ' + dua + ' · libramiento ' + fmtDate(fecha) + ' · vence ' + fmtDate(venc)); }
+      NAC_EDIT = null;
+      toast('Nacionalización actualizada', 'ok', 'DUA ' + dua + ' · vence el ' + fmtDate(venc));
+    } else {
+      DB.nacionalizaciones.push({ id: uid(), dua, fecha, vencimiento: venc, contenedor: cont, obs, retirado: null, creado: new Date().toISOString(), usuario: nombreUsuarioSesion() });
+      auditar('Nacionalización registrada', 'DUA ' + dua + ' · libramiento ' + fmtDate(fecha) + ' · vence ' + fmtDate(venc) + ' (15 días hábiles)');
+      toast('Nacionalización registrada', 'ok', 'DUA ' + dua + ' · retirar antes del ' + fmtDate(venc) + ' (15 días hábiles)');
+    }
+    dataChanged();
+  };
+  const cancelBtn = $('#nacCancelEdit');
+  if (cancelBtn) cancelBtn.onclick = () => { NAC_EDIT = null; RENDERERS.aduana(); };
+  updateNacTbl();
+  function updateNacTbl() {
+    const el = $('#nacTbl');
+    if (!el) return;
+    const puedeAdu = puede('aduana');
+    const nacs = nacionalizaciones().slice().sort(nacOrden);
+    if (!nacs.length) { el.innerHTML = '<p class="muted" style="padding:6px 2px 2px">Sin nacionalizaciones registradas. Cuando se libere un DUA de importación definitiva (se desaduane la mercadería), registralo acá para seguir el plazo de retiro de 15 días hábiles con su alarma.</p>'; return; }
+    let html = '<div class="tbl-wrap"><table class="tbl"><thead><tr>' +
+      '<th>DUA</th><th>Contenedor</th><th>Libramiento</th><th>Vencimiento</th><th>Plazo · estado</th><th class="num">Stock del DUA en depósito</th><th>Observaciones</th><th></th>' +
+      '</tr></thead><tbody>';
+    for (const n of nacs) {
+      const est = estadoNacionalizacion(n);
+      const stock = stockDeDUA(n.dua);
+      html += '<tr' + (est.k === 'retirado' ? ' style="opacity:.55"' : '') + '>' +
+        '<td class="coord strong">' + esc(n.dua) + '</td>' +
+        '<td class="mono">' + esc(n.contenedor || '—') + '</td>' +
+        '<td class="mono">' + fmtDate(n.fecha) + '</td>' +
+        '<td class="mono"><b>' + fmtDate(n.vencimiento) + '</b></td>' +
+        '<td><span class="badge ' + est.cls + '">' + est.t + '</span> <span class="muted" style="font-size:11.5px">' + esc(textoPlazoNac(n)) + '</span></td>' +
+        '<td class="num">' + fmtInt(stock) + (stock === 0 ? ' <span class="muted">(sin mercadería)</span>' : ' cajas') + '</td>' +
+        '<td>' + esc(n.obs || '—') + '</td>' +
+        '<td><div class="row-actions">' +
+        (puedeAdu ? (n.retirado
+          ? '<button class="icon-btn" data-nacundo="' + n.id + '" title="Volver a marcar como pendiente de retiro">' + ICONS.swap + '</button>'
+          : '<button class="icon-btn" data-nacok="' + n.id + '" title="Marcar como retirado">' + ICONS.check + '</button>') : '') +
+        (puedeAdu ? '<button class="icon-btn" data-nacedit="' + n.id + '" title="Editar nacionalización">' + ICONS.edit + '</button>' : '') +
+        (puedeAdu ? '<button class="icon-btn danger" data-nacdel="' + n.id + '" title="Quitar nacionalización">' + ICONS.x + '</button>' : '') +
+        '</div></td></tr>';
+    }
+    html += '</tbody></table></div>';
+    el.innerHTML = html;
+    $$('#nacTbl [data-nacok]').forEach(b => b.onclick = async () => {
+      const n = nacionalizaciones().find(x => x.id === b.dataset.nacok);
+      if (!n) return;
+      const confirmar = await confirmDialog({
+        title: 'Marcar como retirado',
+        html: '¿La mercadería del DUA <b>' + esc(n.dua) + '</b> ya fue retirada del depósito?<br><br>Se registra el retiro físico con fecha de hoy, <b>' + fmtDate(todayISO()) + '</b>, y se apaga su alarma.',
+        yes: 'Sí, retirado',
+      });
+      if (!confirmar) return;
+      n.retirado = { fecha: todayISO(), obs: '' };
+      auditar('Nacionalización retirada', 'DUA ' + n.dua + ' · retirada el ' + fmtDate(todayISO()) + ' · vencía ' + fmtDate(n.vencimiento));
+      toast('Retiro registrado', 'ok', 'DUA ' + n.dua + ' · retirado el ' + fmtDate(todayISO()));
+      dataChanged();
+    });
+    $$('#nacTbl [data-nacundo]').forEach(b => b.onclick = () => {
+      const n = nacionalizaciones().find(x => x.id === b.dataset.nacundo);
+      if (!n) return;
+      n.retirado = null;
+      auditar('Retiro de nacionalización deshecho', 'DUA ' + n.dua + ' · vuelve a estar pendiente de retiro · vence ' + fmtDate(n.vencimiento));
+      toast('Vuelve a estar pendiente de retiro', 'warn', 'DUA ' + n.dua + ' · ' + textoPlazoNac(n));
+      dataChanged();
+    });
+    $$('#nacTbl [data-nacedit]').forEach(b => b.onclick = () => { NAC_EDIT = b.dataset.nacedit; RENDERERS.aduana(); window.scrollTo({ top: 0, behavior: 'smooth' }); });
+    $$('#nacTbl [data-nacdel]').forEach(b => b.onclick = async () => {
+      const n = nacionalizaciones().find(x => x.id === b.dataset.nacdel);
+      if (!n) return;
+      const confirmar = await confirmDialog({
+        title: 'Quitar nacionalización',
+        html: '¿Quitar la nacionalización del DUA <b>' + esc(n.dua) + '</b>?<br><br>Se apaga su alarma de retiro y se borra el registro (los movimientos no se tocan).',
+        yes: 'Quitar', danger: true,
+      });
+      if (!confirmar) return;
+      DB.nacionalizaciones = nacionalizaciones().filter(x => x.id !== n.id);
+      if (NAC_EDIT === n.id) NAC_EDIT = null;
+      auditar('Nacionalización quitada', 'DUA ' + n.dua + ' · vencía ' + fmtDate(n.vencimiento));
+      toast('Nacionalización quitada', 'warn', 'DUA ' + n.dua);
+      dataChanged();
+    });
+  }
+}
+
+
 RENDERERS.aduana = function (patch) {
   Object.assign(ADU_F, patch);
   const el = $('#view-aduana');
@@ -6257,6 +6481,7 @@ RENDERERS.aduana = function (patch) {
       '<div class="kpi ok"><div class="kpi-label">DUAs con saldo</div><div class="kpi-value">' + fmtInt(conSaldo) + '</div><div class="kpi-sub">Mercadería aún en depósito</div></div>' +
       '<div class="kpi warn"><div class="kpi-label">Alerta de permanencia</div><div class="kpi-value">' + fmtInt(DB.config.alertaPermanencia) + ' <small>días</small></div><div class="kpi-sub">Umbral configurable · vencen al doble</div></div>' +
     '</div>' +
+    nacionalizacionesCardHTML(dues) +
     '<div class="filterbar">' +
       '<div class="search-box">' + ICONS.search + '<input id="aduQ" placeholder="Buscar DUA, contenedor, cliente o stock…" value="' + esc(ADU_F.q) + '"></div>' +
       '<select id="aduEstado"><option value="todos">Todos los estados documentales</option>' + ESTADOS_ADUANA.map(e => '<option>' + e + '</option>').join('') + '</select>' +
@@ -6278,6 +6503,7 @@ RENDERERS.aduana = function (patch) {
     toast('Umbral de permanencia actualizado', 'ok', v + ' días');
   };
   updateAduTbl();
+  bindNacionalizaciones();
 
   function updateAduTbl() {
     const q = ADU_F.q.trim().toLowerCase();
@@ -6735,6 +6961,8 @@ function openMovModal(mov, linea, tipoFijo) {
         fieldHTML('mv-cliente', 'Cliente', inp('mv-cliente', m.cliente, 'list="dl-clientes" placeholder="ej. Hidalgo, Henil"')) +
         fieldHTML('mv-cont', 'Contenedor', inp('mv-cont', m.contenedor, 'list="dl-cont" placeholder="ej. EGHU 325697-7"')) +
         fieldHTML('mv-dua', 'DUA', inp('mv-dua', m.dua, 'list="dl-dua" placeholder="ej. 819365"')) +
+        fieldHTML('mv-mat1', 'Matrícula camión', inp('mv-mat1', m.matriculaCamion || '', 'placeholder="ej. SCU 4321"'), 'Para el remito/comprobante: vehículo que retira o entrega la mercadería') +
+        fieldHTML('mv-mat2', 'Matrícula zorra / remolque', inp('mv-mat2', m.matriculaZorra || '', 'placeholder="ej. AA 12 BB (opcional)"'), 'Solo si el camión arrastra zorra o remolque: se imprime junto a la matrícula del camión') +
         fieldHTML('mv-prod', 'Producto', inp('mv-prod', m.producto, 'list="dl-prod" placeholder="ej. Silicon Paper (o escribí uno nuevo)"')) +
         fieldHTML('mv-med', 'Medida', inp('mv-med', m.medida, 'list="dl-med" placeholder="ej. 40×20, 6x2840grs"')) +
         fieldHTML('mv-coord', 'Coordenada', inp('mv-coord', m.coordenada, 'list="dl-coords" placeholder="ej. A000 o Piso" autocomplete="off"'), 'Escribila (ej. b440 → B440) o elegila de la lista · orden numérico por pasillo · Módulos A–F o Piso') +
@@ -7074,6 +7302,7 @@ function openMovModal(mov, linea, tipoFijo) {
         const nuevo = {
           fecha: get('mv-fecha'), tipo: get('mv-tipo'), nroStock: get('mv-stock') || '0',
           cliente: get('mv-cliente'), contenedor: get('mv-cont') || '0', dua: get('mv-dua'),
+          matriculaCamion: get('mv-mat1'), matriculaZorra: get('mv-mat2'),
           producto: get('mv-prod'), medida: get('mv-med') || '0', coordenada: get('mv-coord'),
           nivel: (() => { const n = nivelesDe(get('mv-coord')); return n > 1 ? Math.max(1, Math.min(n, Number($('#mv-nivel').value) || 1)) : 1; })(),
           cantidad: Math.abs(Number(get('mv-cant')) || 0), refDoc: normalizarRefDoc(get('mv-ref')), obs: get('mv-obs'),
@@ -8613,6 +8842,11 @@ function comprobanteBodyHTML(movs, titulo) {
   const clientes = Array.from(new Set(lista.map(m => m.cliente).filter(Boolean)));
   const duas = Array.from(new Set(lista.map(m => String(m.dua == null ? '' : m.dua).trim()).filter(Boolean)));
   const conts = Array.from(new Set(lista.map(m => String(m.contenedor == null ? '' : m.contenedor).trim()).filter(c => c && c !== '0')));
+  const mats = Array.from(new Set(lista.map(m => String(m.matriculaCamion == null ? '' : m.matriculaCamion).trim()).filter(Boolean)));
+  const zorras = Array.from(new Set(lista.map(m => String(m.matriculaZorra == null ? '' : m.matriculaZorra).trim()).filter(Boolean)));
+  const vehiculo = mats.length || zorras.length
+    ? (mats.join(' · ') || '—') + (zorras.length ? ' + zorra ' + zorras.join(' · ') : '')
+    : '';
   const total = lista.reduce((a, m) => a + Math.abs(Number(m.cantidad) || 0), 0);
   const obss = Array.from(new Set(lista.map(m => String(m.obs || '').trim()).filter(Boolean)));
   const th = (t, num) => '<th' + (num ? ' class="num"' : '') + '>' + esc(t) + '</th>';
@@ -8622,9 +8856,9 @@ function comprobanteBodyHTML(movs, titulo) {
       '<div class="remito-meta"><b>Emitido el ' + esc(stampNow()) + '</b> · ' + esc(titulo || 'Comprobante de depósito fiscal DAP1914') +
         ' · ' + lista.length + ' posición(es)</div>' +
       '<table class="print-tbl remito-datos"><tr>' +
-        '<th>Cliente</th><th>DUA</th><th>Contenedor</th><th>Fecha del movimiento</th><th class="num">Posiciones</th><th class="num">Total cajas</th></tr>' +
+        '<th>Cliente</th><th>DUA</th><th>Contenedor</th><th>Vehículo / matrícula(s)</th><th>Fecha del movimiento</th><th class="num">Posiciones</th><th class="num">Total cajas</th></tr>' +
         '<tr><td>' + esc(clientes.join(' · ') || '—') + '</td><td>' + esc(duas.join(' · ') || '—') + '</td>' +
-        '<td>' + esc(conts.join(' · ') || '—') + '</td><td>' + esc(fmtDate(m0.fecha)) + '</td>' +
+        '<td>' + esc(conts.join(' · ') || '—') + '</td><td class="mono">' + esc(vehiculo || '—') + '</td><td>' + esc(fmtDate(m0.fecha)) + '</td>' +
         '<td class="num">' + lista.length + '</td><td class="num"><b>' + fmtInt(total) + '</b></td></tr></table>' +
       '<table class="print-tbl remito-detalle"><tr>' +
         th('Posición') + th('Sector') + th('N.º stock') + th('Producto / SKU') + th('Medida') + th('Cajas', true) + th('Ref. / documento') + '</tr>' +
