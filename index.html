@@ -261,6 +261,12 @@ body {
 }
 .icon-btn:hover { background: var(--surface-3); color: var(--text); }
 .icon-btn.danger:hover { background: var(--danger-soft); color: var(--danger); }
+/* Egreso por posición: lista de SKUs de un palet compartido */
+.pos-pick-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.pos-pick { display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 9px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); color: var(--text); cursor: pointer; font-size: 13px; }
+.pos-pick:hover { border-color: var(--accent); }
+.pp-nombre { font-weight: 600; }
+.pp-datos { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- Badges y chips ---------- */
 
@@ -3891,6 +3897,22 @@ function lineasInventarioCache() {
   return _lineasCache;
 }
 function invalidate() { _lineasCache = null; }
+/* Cabecera del pallet de una partida de inventario (DUA, contenedor y nivel del
+   último movimiento que los trae): completa sola los egresos que llegan con la
+   partida o con la posición — mismo criterio que el saldo por partida. */
+function datosPalletPartida(l) {
+  const movs = DB.movimientos.filter(m =>
+    normCoord(m.coordenada) === l.coordenada && String(m.nroStock ?? '') === l.nroStock &&
+    m.cliente === l.cliente && normKey(m.producto) === normKey(l.producto) &&
+    normKey(m.medida || '0') === l.medidaNorm);
+  const conDatos = movs.filter(m => (m.dua && m.dua !== '0') || (m.contenedor && m.contenedor !== '0'));
+  const ult = conDatos.length ? conDatos[conDatos.length - 1] : (movs.length ? movs[movs.length - 1] : null);
+  return {
+    dua: ult && ult.dua && ult.dua !== '0' ? String(ult.dua) : '',
+    contenedor: ult && ult.contenedor && ult.contenedor !== '0' ? ult.contenedor : '',
+    nivel: Math.max(1, Number(ult && ult.nivel) || 1),
+  };
+}
 
 function dataChanged() {
   invalidate();
@@ -6656,6 +6678,9 @@ function contenidoPosicionHTML(coord) {
    ============================================================ */
 function openMovModal(mov, linea, tipoFijo) {
   const dl = dataListValues();
+  /* Posiciones con stock para el autocompletado de egresos por posición */
+  const occ = Array.from(new Set(lineasInventarioCache().filter(l => l.stock > 0).map(l => l.coordenada)))
+    .filter(c => COORDS.includes(c)).sort(ordenCoord);
   const editing = !!mov;
   if (editing && !puede('mov')) { toast('Tu usuario no tiene permiso para editar movimientos', 'warn'); return; }
   /* «Agregar SKU / caja a esta posición»: cabecera precargada desde el pallet
@@ -6663,6 +6688,10 @@ function openMovModal(mov, linea, tipoFijo) {
      de esa posición); solo se completa el nuevo Producto, Medida y Cantidad. */
   const agregando = !mov && linea && linea.agregar;
   const ses = cabeceraSesion();
+  /* Cabecera del pallet de la partida (DUA, contenedor y nivel de su último
+     movimiento con datos): precarga los egresos que llegan con la partida
+     (p. ej. desde Stock Actual) — mismo origen que el autocompletado por posición. */
+  const dp = (linea && !agregando) ? datosPalletPartida(linea) : { dua: '', contenedor: '', nivel: 1 };
   const m = mov || (agregando ? {
     fecha: linea.fecha || todayISO(), tipo: 'Ingreso', nroStock: linea.nroStock || '0',
     cliente: linea.cliente || '', contenedor: linea.contenedor || '', dua: linea.dua || '',
@@ -6674,10 +6703,11 @@ function openMovModal(mov, linea, tipoFijo) {
     fecha: todayISO(), tipo: tipoFijo || 'Ingreso',
     nroStock: linea ? linea.nroStock : (ses.nroStock || ''),
     cliente: linea ? linea.cliente : (ses.cliente || ''),
-    contenedor: linea ? (linea.contenedor || '') : (ses.contenedor || ''),
-    dua: linea ? (linea.dua || '') : (ses.dua || ''),
-    producto: linea ? linea.producto : '', medida: linea ? linea.medida : '',
-    coordenada: linea ? linea.coordenada : '', cantidad: '',
+    contenedor: linea ? (dp.contenedor || '') : (ses.contenedor || ''),
+    dua: linea ? (dp.dua || '') : (ses.dua || ''),
+    producto: linea ? linea.producto : '',
+    medida: linea ? (linea.medida && linea.medida !== '0' ? linea.medida : '') : '',
+    coordenada: linea ? linea.coordenada : '', nivel: linea ? (dp.nivel || 1) : 1, cantidad: '',
     refDoc: tipoFijo === 'Egreso' ? 'Salida' : (ses.refDoc || 'INGRESO'), obs: '', impacto: null,
   });
   const impactoInicial = editing ? impactoDe(m) : impactoCalculado(m.tipo, m.cantidad || 0);
@@ -6695,6 +6725,10 @@ function openMovModal(mov, linea, tipoFijo) {
       '<div class="form-grid">' +
         fieldHTML('mv-fecha', 'Fecha', inp('mv-fecha', m.fecha, 'type="date"')) +
         fieldHTML('mv-tipo', 'Tipo movimiento', selHTML('mv-tipo', TIPOS, m.tipo)) +
+        '<div id="mv-pos-wrap" style="display:none">' +
+          fieldHTML('mv-pos', 'Posición (autocompleta)', inp('mv-pos', '', 'list="dl-occ" placeholder="ej. B440 o Piso" autocomplete="off"'), 'Solo en egresos: escribí o elegí la posición y los datos del pallet (cliente, N.º stock, DUA, contenedor, producto, medida y nivel) se completan solos') +
+          datalistHTML('dl-occ', occ) +
+        '</div>' +
         fieldHTML('mv-stock', 'N.º stock', inp('mv-stock', m.nroStock, 'list="dl-stocks" placeholder="ej. 3236, 3241-3242 o 0"')) +
         fieldHTML('mv-cliente', 'Cliente', inp('mv-cliente', m.cliente, 'list="dl-clientes" placeholder="ej. Hidalgo, Henil"')) +
         fieldHTML('mv-cont', 'Contenedor', inp('mv-cont', m.contenedor, 'list="dl-cont" placeholder="ej. EGHU 325697-7"')) +
@@ -6707,6 +6741,7 @@ function openMovModal(mov, linea, tipoFijo) {
         fieldHTML('mv-ref', 'Ref. / documento', inp('mv-ref', m.refDoc, 'list="dl-ref" placeholder="ej. Ingreso, Salida, Remito 123"')) +
         fieldHTML('mv-obs', 'Observaciones', inp('mv-obs', m.obs, 'placeholder="ej. 1 pallet, 22 pallets"')) +
       '</div>' +
+      '<div id="mv-pos-info"></div>' +
       (editing ? '' : '<div id="mvLineasExtra"></div>' +
         '<div style="margin-top:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap"><button class="btn sm" id="mvAddLinea">' + ICONS.plus + ' Agregar producto al pallet</button>' +
         '<span class="muted" style="font-size:12px;max-width:640px">Las líneas comparten coordenada, nivel, N.º stock, DUA, contenedor y fecha; cada una impacta a su propio producto y la posición queda como <b>palet compartido</b>.</span></div>') +
@@ -6815,7 +6850,82 @@ function openMovModal(mov, linea, tipoFijo) {
         }
         $('#mv-preview').innerHTML = 'Este movimiento <b>' + sgn + fmtInt(Math.abs(imp)) + '</b> cajas al stock de <b>' + esc(c || '—') + '</b>.' + extra;
       };
-      $('#mv-tipo').onchange = preview;
+      /* ---- Egreso por posición: la posición completa sola los demás campos ---- */
+      const syncPosHelper = () => {
+        const w = $('#mv-pos-wrap');
+        if (!w) return;
+        const mostrar = !editing && !agregando && $('#mv-tipo').value === 'Egreso';
+        w.style.display = mostrar ? '' : 'none';
+        const inf = $('#mv-pos-info');
+        if (!mostrar && inf) inf.innerHTML = '';
+      };
+      /* Llena el formulario con la partida de esa posición: cabecera del pallet
+         (N.º, cliente, DUA, contenedor, nivel) + producto y medida. */
+      const llenarDesdeLinea = (l) => {
+        const d = datosPalletPartida(l);
+        const set = (id, v) => { const e = $('#' + id); if (e) e.value = v == null ? '' : String(v); };
+        set('mv-stock', l.nroStock);
+        set('mv-cliente', l.cliente);
+        set('mv-cont', d.contenedor);
+        set('mv-dua', d.dua);
+        set('mv-prod', l.producto);
+        set('mv-med', l.medida && l.medida !== '0' ? l.medida : '');
+        set('mv-coord', l.coordenada);
+        syncNivel();
+        const nl = $('#mv-nivel');
+        if (nl && d.nivel > 1) nl.value = String(Math.min(nivelesDe(l.coordenada) || d.nivel, d.nivel));
+        aplicarCatalogo();
+        preview();
+      };
+      const aplicarPosicion = () => {
+        const el = $('#mv-pos'), info = $('#mv-pos-info');
+        if (!el || !info) return;
+        el.value = coordTecleada(el.value);
+        const pos = el.value.trim();
+        if (!pos) { info.innerHTML = ''; return; }
+        const confirmacion = (l) => {
+          const d = datosPalletPartida(l), res = reservadoDeLinea(l.key);
+          return '<div class="alert info">' + ICONS.alert + '<div><b>' + esc(pos) + ' · ' + esc(l.producto) + (l.medida && l.medida !== '0' ? ' ' + esc(l.medida) : '') + '</b> — completado: cliente <b>' + esc(l.cliente || '—') + '</b>, N.º stock <b>' + esc(l.nroStock || '0') + '</b>, DUA <b>' + esc(d.dua || '—') + '</b>, contenedor <b>' + esc(d.contenedor || '—') + '</b>, nivel <b>N' + d.nivel + '</b> · stock <b>' + fmtInt(l.stock) + '</b> cajas' + (res > 0 ? ' (reservadas ' + fmtInt(res) + ' · disponibles <b>' + fmtInt(Math.max(0, disponibleDeLinea(l))) + '</b>)' : ' disponibles') + '. Solo falta la <b>cantidad</b>.</div></div>';
+        };
+        if (!COORDS.includes(pos)) {
+          info.innerHTML = '<div class="alert warn">' + ICONS.alert + '<div>La posición <b>' + esc(pos) + '</b> no existe en el plano — escribila como aparece en el rack (ej. B440) o elegila de la lista.</div></div>';
+          return;
+        }
+        const lineas = lineasInventarioCache().filter(l => l.coordenada === pos && l.stock > 0);
+        if (!lineas.length) {
+          info.innerHTML = '<div class="alert warn">' + ICONS.alert + '<div><b>' + esc(pos) + '</b> está sin stock: no hay nada que egresar de esa posición.</div></div>';
+          return;
+        }
+        if (lineas.length === 1) {
+          llenarDesdeLinea(lineas[0]);
+          info.innerHTML = confirmacion(lineas[0]);
+          $('#mv-cant').focus();
+          return;
+        }
+        /* Palet compartido: tocar el SKU a egresar completa sus datos */
+        info.innerHTML = '<div class="alert info">' + ICONS.alert + '<div><b>' + esc(pos) + ' es un palet compartido (' + lineas.length + ' SKUs)</b> — tocá el que vas a egresar y sus datos se completan solos:</div></div>' +
+          '<div class="pos-pick-list">' +
+          lineas.map((l, i) => '<button type="button" class="pos-pick" data-pp="' + i + '">' +
+            '<span class="pp-nombre">' + esc(l.producto) + (l.medida && l.medida !== '0' ? ' ' + esc(l.medida) : '') + '</span>' +
+            '<span class="pp-datos">N.º ' + esc(l.nroStock || '0') + ' · ' + esc(l.cliente || '—') + ' · <b>' + fmtInt(Math.max(0, disponibleDeLinea(l))) + '</b> disp. (stock ' + fmtInt(l.stock) + ')</span>' +
+          '</button>').join('') + '</div>';
+        $$('#mv-pos-info [data-pp]').forEach(b => b.onclick = () => {
+          const l = lineas[Number(b.dataset.pp)];
+          llenarDesdeLinea(l);
+          info.innerHTML = confirmacion(l);
+          $('#mv-cant').focus();
+        });
+      };
+      const posEl = $('#mv-pos');
+      if (posEl) {
+        /* mientras escribe completa en vivo si ya es una posición válida; al salir
+           del campo normaliza (b440 → B440) y completa siempre */
+        posEl.oninput = debounce(() => { const v = $('#mv-pos').value; if (v && COORDS.includes(coordTecleada(v))) aplicarPosicion(); }, 300);
+        posEl.onchange = aplicarPosicion;
+        if (!editing && !agregando && m.coordenada && m.tipo === 'Egreso') posEl.value = m.coordenada;
+      }
+      syncPosHelper();
+      $('#mv-tipo').onchange = () => { syncPosHelper(); preview(); };
       $('#mv-cant').oninput = preview;
       $('#mv-coord').onchange = () => { const el = $('#mv-coord'); el.value = coordTecleada(el.value); syncNivel(); preview(); };
       $('#mv-imp').oninput = preview;
